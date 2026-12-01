@@ -613,6 +613,7 @@ CURVE_W.update({f"c2w_{k}{n}": (k, n) for k in ("s", "c") for n in (2, 6, 12, 20
 CURVE_W.update({f"c2w_r{n}": ("r", n) for n in (2, 4, 6, 8, 12, 16)})
 CURVE_W.update({f"c2w_s{n}nb": ("s", n) for n in (4, 8, 16, 30)})
 CURVE_W["c2w_c16nb"] = ("c", 16)  # 2026-12-01: the clumped read without the wrist bias (chain2-curves supplement 5)
+CURVE_W.update({f"c2w_s{n}nw": ("s", n) for n in (4, 16, 30)})  # 2026-12-01: no weighting at all, every key bias 0 (supplement 7)
 BODY_READS = BODY_READS + tuple(CURVE_A) + tuple(CURVE_W)
 # reads that draw from the call's noise seed (body["draw_seed"], set by the runner)
 CALL_SEED_READS = ("bwm_b16",) + tuple(k for k, (_, x) in CURVE_A.items() if x > 0) + tuple(k for k, (m, _) in CURVE_W.items()
@@ -684,7 +685,7 @@ def curve_read(last: str, grid: sel.Grid, body: dict, b: torch.Tensor, ag: torch
     Task 015: c2a_rd<x> reads the sinks inside the body and the 48 agentview tokens off the sinks without their first round(x 48) in a
     random order from the generator 3 + draw_seed (biased as above; rd100 with the sink off the body reads no other agentview token);
     c2a_bg<x>nb: c2a_bg<x>'s set without the agentview bias; c2w_r<n>: ``quad_pick`` seeded with draw_seed (a new set every call);
-    c2w_s<n>nb: c2w_s<n>'s set without the wrist bias."""
+    c2w_s<n>nb: c2w_s<n>'s set without the wrist bias; c2w_s<n>nw: the same set with every bias 0."""
     half = grid.width // 2
     sink_set = {int(x) for x in sink.tolist()}
     if last in CURVE_A:
@@ -734,6 +735,8 @@ def curve_read(last: str, grid: sel.Grid, body: dict, b: torch.Tensor, ag: torch
     for chosen, lg in groups:
         rows.append(chosen)
         bias.update({int(j): lg2 + lg for j in chosen.tolist()})
+    if last.endswith("nw"):  # no weighting at all: neither the camera weights nor log(Kf / pf)
+        bias = {j: 0.0 for j in bias}
     rows = torch.sort(torch.cat(rows)).values
     if torch.unique(rows).numel() != rows.numel() or not bool((rows < grid.per_frame).all()) or sink_set & set(a_read.tolist()):
         raise RuntimeError(f"curve_read {last}: overlapping groups or a far-frame token in {rows.tolist()}")
