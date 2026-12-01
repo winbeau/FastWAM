@@ -203,7 +203,7 @@ def test_more_config():
            + [f"c2a_bg{s}nb" for s in ("25", "50", "75", "100")] + [f"c2w_{k}{n}" for k in "sc" for n in (2, 6, 12, 20, 24, 38)]
            + [f"c2w_r{n}" for n in (2, 4, 6, 8, 12, 16)] + [f"c2w_s{n}nb" for n in (4, 8, 16, 30)])
     assert len(new) == 42 and set(new) <= set(fv.CURVE_A) | set(fv.CURVE_W)
-    assert len(fv.CURVE_A) + len(fv.CURVE_W) == 19 + 42
+    assert len(fv.CURVE_A) + len(fv.CURVE_W) == 19 + 42 + 1  # + c2w_c16nb (supplement 5)
     assert {f"c2w_r{n}" for n in (2, 4, 6, 8, 12, 16)} <= set(fv.CALL_SEED_READS)
     assert {f"c2a_rd{s}" for s in X8} | {"c2a_bg25nb"} <= set(fv.CALL_SEED_READS)
     assert not {"c2w_s2", "c2w_s4nb", "c2w_s38"} & set(fv.CALL_SEED_READS)
@@ -219,5 +219,5 @@ def test_clumped_no_bias():
         assert len(w) == 16 and all(b0[j] == pytest.approx(LG2) and b[j] == pytest.approx(LG2 + math.log(47 / 16)) for j in w)
         assert all(b0[j] == b[j] for j in r - w)
     assert "c2w_c16nb" in fv.CALL_SEED_READS
-    parse_config({"method": "prune", "num_inference_steps": 10, "prune": {"selection": "av", "warmup_steps": 1, "keep_ratio": 0.2, "fovea": "interlace_w", "step0": "b",
+    parse_config({"method": "prune", "num_inference_steps": 10, "record_attention": True, "score_layer": 18, "prune": {"selection": "av", "warmup_steps": 1, "keep_ratio": 0.2, "fovea": "interlace_w", "step0": "b",
                   "step0_draft": "near", "late": "f1s84", "late_extra": 10, "late_plan_core": "measured", "late_read": "jump", "late_read_last": "c2w_c16nb", "step0_gain": 1.05}})
