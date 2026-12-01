@@ -612,6 +612,7 @@ CURVE_A.update({f"c2a_bg{s}nb": ("bg", _C2X[s]) for s in ("25", "50", "75", "100
 CURVE_W.update({f"c2w_{k}{n}": (k, n) for k in ("s", "c") for n in (2, 6, 12, 20, 24, 38)})
 CURVE_W.update({f"c2w_r{n}": ("r", n) for n in (2, 4, 6, 8, 12, 16)})
 CURVE_W.update({f"c2w_s{n}nb": ("s", n) for n in (4, 8, 16, 30)})
+CURVE_W["c2w_c16nb"] = ("c", 16)  # 2026-12-01: the clumped read without the wrist bias (chain2-curves supplement 5)
 BODY_READS = BODY_READS + tuple(CURVE_A) + tuple(CURVE_W)
 # reads that draw from the call's noise seed (body["draw_seed"], set by the runner)
 CALL_SEED_READS = ("bwm_b16",) + tuple(k for k, (_, x) in CURVE_A.items() if x > 0) + tuple(k for k, (m, _) in CURVE_W.items()

@@ -207,3 +207,17 @@ def test_more_config():
     assert {f"c2w_r{n}" for n in (2, 4, 6, 8, 12, 16)} <= set(fv.CALL_SEED_READS)
     assert {f"c2a_rd{s}" for s in X8} | {"c2a_bg25nb"} <= set(fv.CALL_SEED_READS)
     assert not {"c2w_s2", "c2w_s4nb", "c2w_s38"} & set(fv.CALL_SEED_READS)
+
+
+def test_clumped_no_bias():
+    """chain2-curves supplement 5: c2w_c16nb reads c2w_c16's set (any call seed); only the 16 wrist reads lose log(47 / 16)."""
+    for seed in (0, 7, 991):
+        r, b, z = _read("c2w_c16", seed=seed)
+        r0, b0, z0 = _read("c2w_c16nb", seed=seed)
+        assert r == r0 and z == z0
+        w = {j for j in r if j in WR and j not in (78, 82)}
+        assert len(w) == 16 and all(b0[j] == pytest.approx(LG2) and b[j] == pytest.approx(LG2 + math.log(47 / 16)) for j in w)
+        assert all(b0[j] == b[j] for j in r - w)
+    assert "c2w_c16nb" in fv.CALL_SEED_READS
+    parse_config({"method": "prune", "num_inference_steps": 10, "prune": {"selection": "av", "warmup_steps": 1, "keep_ratio": 0.2, "fovea": "interlace_w", "step0": "b",
+                  "step0_draft": "near", "late": "f1s84", "late_extra": 10, "late_plan_core": "measured", "late_read": "jump", "late_read_last": "c2w_c16nb", "step0_gain": 1.05}})
