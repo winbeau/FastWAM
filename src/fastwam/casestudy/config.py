@@ -86,7 +86,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 METHODS = ("dense", "prune", "teacache", "noise")
-SELECTIONS = ("av", "vv", "cf", "random", "diff", "diff_global")
+SELECTIONS = ("av", "vv", "cf", "random", "diff", "diff_global", "role_split", "uniform_all")
 STEP0 = ("b", "d")
 DRAFT_MODS = ("prior", "atten", "white", "low", "high", "wrist", "agent", "far", "near", "shift", "real")
 MECH_KEYS = {"steps", "calls", "sets", "noise", "patch_set", "patch_ranges", "selfkey", "lens_fit", "lens_apply",
@@ -337,6 +337,11 @@ class PruneConfig:
     #: reweight-pure10: pure 10-step spatial sparsity on the fixed near-frame body + wrist set S with independent
     #: Action / Video reweighting (no step skipping, step0_gain = 1.0).
     pure10: Optional[Pure10Config] = None
+    #: Unified GeoMass camera-role selection options (selection in {"role_split", "uniform_all"}).
+    #: role_bias: "none" | "strict" (GeoMass exact HT: log(F_eff) det + log(N_w/n_w) wrist) | "ht" (uniform log(Kf/k)).
+    role_bias: str = "none"
+    role_bias_lam: float = 1.0
+    far_gamma: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -603,6 +608,9 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             late_read_tips=tuple(int(x) for x in block.get("late_read_tips", (78, 82))),
             sameset_vbias=str(block.get("sameset_vbias", "rule")),
             pure10=pure10,
+            role_bias=str(block.get("role_bias", "none")),
+            role_bias_lam=float(block.get("role_bias_lam", 1.0)),
+            far_gamma=float(block.get("far_gamma", 0.5)),
         )
         if prune.pure10 is not None:
             p10 = prune.pure10
@@ -710,10 +718,11 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
                  "prune.reselect_step (1..9) needs prune.mem_route")
         _require(not (prune.mem and prune.side0_use is not None), "prune.mem and prune.side0 are exclusive")
         _require(prune.selection in SELECTIONS, f"prune.selection must be one of {SELECTIONS}")
-        if prune.selection in ("diff", "diff_global"):
+        if prune.selection in ("diff", "diff_global", "role_split", "uniform_all"):
             _require(prune.warmup_steps == 1 and prune.score_step is None and prune.kept_index is None
                      and prune.score_frames is None and not prune.reselect_every_step and prune.extra_keep_ratio == 0.0
-                     and prune.gate is None, "the diff selections score once at the warm-up step 0 (no other selection option)")
+                     and prune.gate is None, "the diff/role selections score once at the warm-up step 0 (no other selection option)")
+        _require(prune.role_bias in ("none", "strict", "ht"), "prune.role_bias must be none, strict, or ht")
         _require(not prune.diff_debug_av or prune.selection in ("diff", "diff_global"), "prune.diff_debug_av needs a diff selection")
         _require(0.0 <= prune.keep_ratio <= 1.0, "prune.keep_ratio must be in [0, 1]")
         _require(1 <= prune.warmup_steps < steps, "prune.warmup_steps must be in [1, num_inference_steps)")

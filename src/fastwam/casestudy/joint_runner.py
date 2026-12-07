@@ -1148,7 +1148,7 @@ class JointCaseStudyRunner:
         prune = cfg.prune
         is_cf = prune is not None and prune.selection == "cf"
         first_call = self._layers is None
-        want_scores = prune is not None and prune.pure10 is None and prune.selection in ("av", "vv", "cf", "diff", "diff_global")
+        want_scores = prune is not None and prune.pure10 is None and prune.selection in ("av", "vv", "cf", "diff", "diff_global", "role_split", "uniform_all")
         # V→V mass: dumped on dense score runs (record_vv) and needed by selection=vv.
         want_vv = cfg.record_vv or (prune is not None and prune.selection == "vv")
         capture_first_step = cfg.record_attention or want_scores
@@ -1426,6 +1426,7 @@ class JointCaseStudyRunner:
         p10_rows: Optional[torch.Tensor] = None
         p10_act_vec: Optional[torch.Tensor] = None
         p10_vid_mat: Optional[torch.Tensor] = None
+        role_act_vec: Optional[torch.Tensor] = None
         if p10 is not None:
             if float(prune.step0_gain) != 1.0:
                 raise RuntimeError(f"pure10 requires step0_gain == 1.0, got {prune.step0_gain}")
@@ -1557,6 +1558,11 @@ class JointCaseStudyRunner:
                 fv_mask_v = fv_mask_a = None
                 p10_step = p10 is not None and mode == "pruned"
                 p10_mask_v = p10_mask_a = None
+                role_mask_a = None
+                if not p10_step and mode == "pruned" and role_act_vec is not None and bool((role_act_vec != 0).any()):
+                    n_act = int(pre_a["tokens"].shape[1])
+                    role_mask_a = torch.zeros((1, 1, 1, f0 + n_q + n_act), device=model.device, dtype=xv.dtype)
+                    role_mask_a[..., f0:f0 + n_q] = role_act_vec.to(device=model.device, dtype=xv.dtype)
                 if p10_step:
                     if not torch.equal(idx_rel, p10_rows):
                         raise RuntimeError(f"pure10: step {s} computes {idx_rel.tolist()}, not S")
@@ -1799,6 +1805,8 @@ class JointCaseStudyRunner:
                         kept_cols = slice(f0, f0 + n_q)
                         if p10_step:
                             amask = p10_mask_a
+                        elif role_mask_a is not None:
+                            amask = role_mask_a
                     if layer == 0:
                         cost_steps.append([n_q, n_vk, int(io_a[0].shape[1]), int(k_all.shape[1])])
                         cost_dim = int(io_a[0].shape[-1])
@@ -2246,7 +2254,7 @@ class JointCaseStudyRunner:
                 x0 = latents_video.float() - sigma * pred_video.float()
                 z = rearrange(x0[0], "c (f a) (h b) (w e) -> f (h w) (c a b e)", a=pt, b=ph, e=pw)
                 motion_rows.append((z[1] - z[0]).norm(dim=-1))
-            if s == 0 and prune is not None and not route_plan and (prune.selection in ("diff", "diff_global") or fovea_m is not None):
+            if s == 0 and prune is not None and not route_plan and (prune.selection in ("diff", "diff_global", "role_split") or fovea_m is not None):
                 # diff: x0 = x - sigma_v v of the warm-up (full) step, every future token against the pinned current
                 # frame's latent at the same (h, w), over the token's full latent patch.
                 sigma_v = t_video[0].float() / float(model.infer_video_scheduler.num_train_timesteps)
@@ -2452,6 +2460,36 @@ class JointCaseStudyRunner:
                         score = sel.av_scores(p_act, grid) if prune.diff_debug_av else diff_score
                         kept = (sel.topk_indices(score, k) if prune.selection == "diff_global"
                                 else sel.per_view_topk(score, k, grid))
+                    elif prune.selection in ("role_split", "uniform_all"):
+                        if prune.selection == "role_split":
+                            kept, rmeta = sel.role_split_indices(diff_score, k, grid, far_gamma=prune.far_gamma)
+                        else:
+                            kept, rmeta = sel.uniform_all_indices(k, grid, model.device)
+                        if prune.role_bias != "none" and prune.role_bias_lam != 0.0:
+                            n_k = int(kept.numel())
+                            rb = torch.zeros(n_k, dtype=torch.float32)
+                            if prune.role_bias == "ht":
+                                rb.fill_(prune.role_bias_lam * math.log(num_future / float(n_k)))
+                            else:  # "strict": GeoMass exact analytical HT
+                                lg_f = math.log(float(rmeta["n_fut_frames"]))
+                                n_wr_s = len(rmeta["sampled_wrist"])
+                                n_wr_pool = max(1, rmeta["wr_per"] - rmeta["n_tips"])
+                                lg_w = math.log(n_wr_pool / float(max(1, n_wr_s))) if n_wr_s > 0 else 0.0
+                                # Frame factor for 3rd-person smoothly adjusts if far-frame tokens entered
+                                f_eff_3rd = float(rmeta["n_fut_frames"]) / (1.0 + rmeta["n_3rd_far"] / float(max(1, rmeta["n_3rd_near"])))
+                                lg_3rd = math.log(max(1.0, f_eff_3rd))
+                                pf_ = grid.per_frame
+                                half_ = grid.width // 2
+                                for ii, jj in enumerate(kept.cpu().tolist()):
+                                    if jj in rmeta["sampled_wrist"]:
+                                        rb[ii] = prune.role_bias_lam * (lg_f + lg_w)
+                                    elif (jj % pf_) % grid.width >= half_:  # fingertip anchor on wrist
+                                        rb[ii] = prune.role_bias_lam * lg_f
+                                    else:  # deterministic 3rd-person foreground
+                                        rb[ii] = prune.role_bias_lam * lg_3rd
+                            role_act_vec = rb.to(model.device)
+                        else:
+                            role_act_vec = None
                     else:
                         s_act = sel.cf_action_scores(p_act, grid)
                         s_inst = sel.cf_instruction_scores(inst_mass[self._layers["inst"]], grid)

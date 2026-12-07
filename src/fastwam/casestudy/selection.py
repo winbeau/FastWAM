@@ -142,6 +142,140 @@ def diff_scores(x0_future: torch.Tensor, z0: torch.Tensor, grid: Grid) -> torch.
     return (x0_future.float() - z0.float()[grid.future_obs_index(z0.device)]).norm(dim=-1)
 
 
+def fps_grid(h: int, w: int, k: int, anchors: tuple[tuple[int, int], ...] = ()) -> list[tuple[int, int]]:
+    """Deterministic max-min spatial coverage (Farthest Point Sampling) on an h x w grid.
+    Seeds with fixed anchors (e.g. wrist fingertips) or the grid center, then greedily adds
+    the point maximizing squared Euclidean distance to the already-selected set."""
+    if k <= 0:
+        return []
+    pts = [(r, c) for r in range(h) for c in range(w)]
+    if k >= len(pts):
+        return pts
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    chosen: list[tuple[int, int]] = []
+    for a in anchors:
+        if 0 <= a[0] < h and 0 <= a[1] < w and a not in chosen:
+            chosen.append(a)
+            if len(chosen) == k:
+                return chosen
+    if not chosen:
+        chosen.append(min(pts, key=lambda p: ((p[0] - cy) ** 2 + (p[1] - cx) ** 2, p[0], p[1])))
+    chosen_set = set(chosen)
+    while len(chosen) < k:
+        best = max(
+            (p for p in pts if p not in chosen_set),
+            key=lambda p: (
+                min((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 for q in chosen),
+                -((p[0] - cy) ** 2 + (p[1] - cx) ** 2),
+                -p[0], -p[1],
+            ),
+        )
+        chosen.append(best)
+        chosen_set.add(best)
+    return chosen
+
+
+def role_split_indices(
+    score: torch.Tensor,
+    k: int,
+    grid: Grid,
+    tips: tuple[tuple[int, int], ...] = ((5, 1), (5, 5)),
+    far_gamma: float = 0.5,
+) -> tuple[torch.Tensor, dict]:
+    """GeoMass Camera-Role Split selection (50/50 balanced across cameras):
+      - 3rd-person (static): temporal-discounted foreground change (f=0 weight 1.0, f>=1 weight far_gamma^f)
+      - Wrist (ego-motion): deterministic max-min FPS coverage anchored at fingertips (near frame first)
+    Returns (sorted kept indices [k], metadata dict for exact GeoMass HT bias)."""
+    device = score.device
+    pf = grid.per_frame
+    h, w, vw = grid.height, grid.width, grid.width // 2
+    n_fut_frames = grid.frames - 1
+    k = max(1, min(int(k), grid.num_future))
+    k_3rd = (k + 1) // 2
+    k_wr = k - k_3rd
+
+    # 3rd-person: temporal-discounted foreground change
+    s3 = score.float().clone()
+    third, _ = grid.future_view_masks(device)
+    s3[~third] = float("-inf")
+    if far_gamma < 1.0:
+        for f in range(1, n_fut_frames):
+            sl = slice(f * pf, (f + 1) * pf)
+            if far_gamma <= 0.0:
+                s3[sl] = float("-inf")
+            else:
+                s3[sl] = s3[sl] * (far_gamma ** f)
+    idx_3rd = topk_indices(s3, k_3rd).cpu().tolist()
+    n_3rd_near = sum(1 for j in idx_3rd if j < pf)
+    n_3rd_far = len(idx_3rd) - n_3rd_near
+
+    # Wrist: deterministic max-min FPS coverage on near frame (overflow to far frame only if k_wr > h*vw)
+    wr_per = h * vw
+    n_wr_near = min(k_wr, wr_per)
+    n_wr_far = max(0, k_wr - wr_per)
+    pts_near = fps_grid(h, vw, n_wr_near, anchors=tips)
+    idx_wr_near = [r * w + (vw + c) for (r, c) in pts_near]
+    tip_indices = {r * w + (vw + c) for (r, c) in tips[:n_wr_near] if 0 <= r < h and 0 <= c < vw}
+    sampled_wrist = {j for j in idx_wr_near if j not in tip_indices}
+    idx_wr_far = []
+    if n_wr_far > 0 and n_fut_frames > 1:
+        pts_far = fps_grid(h, vw, min(n_wr_far, wr_per), anchors=tips)
+        idx_wr_far = [pf + r * w + (vw + c) for (r, c) in pts_far]
+        sampled_wrist.update(idx_wr_far)
+
+    kept = torch.tensor(sorted(set(idx_3rd + idx_wr_near + idx_wr_far)), dtype=torch.long, device=device)
+    meta = {
+        "n_fut_frames": n_fut_frames,
+        "wr_per": wr_per,
+        "n_tips": len(tip_indices),
+        "n_wr_near": n_wr_near,
+        "n_3rd_near": n_3rd_near,
+        "n_3rd_far": n_3rd_far,
+        "sampled_wrist": sampled_wrist,
+    }
+    return kept, meta
+
+
+def uniform_all_indices(
+    k: int,
+    grid: Grid,
+    device: torch.device,
+    tips: tuple[tuple[int, int], ...] = ((5, 1), (5, 5)),
+) -> tuple[torch.Tensor, dict]:
+    """GeoScaffold-style symmetric uniform spatial coverage (FPS) on BOTH cameras (near frame first)."""
+    pf = grid.per_frame
+    h, w, vw = grid.height, grid.width, grid.width // 2
+    n_fut_frames = grid.frames - 1
+    k = max(1, min(int(k), grid.num_future))
+    k_3rd = (k + 1) // 2
+    k_wr = k - k_3rd
+    cam_per = h * vw
+
+    pts_3rd = fps_grid(h, vw, min(k_3rd, cam_per), anchors=())
+    idx_3rd = [r * w + c for (r, c) in pts_3rd]
+    if k_3rd > cam_per and n_fut_frames > 1:
+        idx_3rd += [pf + r * w + c for (r, c) in fps_grid(h, vw, min(k_3rd - cam_per, cam_per), anchors=())]
+
+    n_wr_near = min(k_wr, cam_per)
+    pts_wr = fps_grid(h, vw, n_wr_near, anchors=tips)
+    idx_wr = [r * w + (vw + c) for (r, c) in pts_wr]
+    tip_indices = {r * w + (vw + c) for (r, c) in tips[:n_wr_near] if 0 <= r < h and 0 <= c < vw}
+    if k_wr > cam_per and n_fut_frames > 1:
+        idx_wr += [pf + r * w + (vw + c) for (r, c) in fps_grid(h, vw, min(k_wr - cam_per, cam_per), anchors=tips)]
+
+    kept = torch.tensor(sorted(set(idx_3rd + idx_wr)), dtype=torch.long, device=device)
+    meta = {
+        "n_fut_frames": n_fut_frames,
+        "wr_per": cam_per,
+        "n_tips": len(tip_indices),
+        "n_wr_near": n_wr_near,
+        "n_3rd_near": min(k_3rd, cam_per),
+        "n_3rd_far": max(0, k_3rd - cam_per),
+        "sampled_wrist": {j for j in idx_wr if j not in tip_indices},
+    }
+    return kept, meta
+
+
 def per_view_topk(score: torch.Tensor, k: int, grid: Grid) -> torch.Tensor:
     """Top ceil(k/2) of the third-person camera's future tokens and top floor(k/2) of the wrist camera's."""
     third, wrist = grid.future_view_masks(score.device)
@@ -198,6 +332,9 @@ __all__ = [
     "cf_instruction_scores",
     "complementary_topk",
     "entropy",
+    "fps_grid",
+    "role_split_indices",
+    "uniform_all_indices",
     "future_mass",
     "gate_score",
     "random_indices",
