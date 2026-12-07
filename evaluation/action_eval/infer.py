@@ -899,7 +899,8 @@ class FastWAMJointPolicy:
                             "terminal_x0_f32", "draft", "reselect", "explore", "explore_plan", "x0d_f16", "zcur_f16",
                             "draft_mod", "late", "drafts_f32", "drafts_step", "drafts_y0_f32", "drafts_y1_f32", "zcur_f32",
                             "kval_f16", "kval_m", "kval_shape", "qm", "late_read", "late_z9_f32", "mech",
-                            "sameset", "sameset_pair", "read_drafts", "final_future_f16", "nbr"):  # sameset (2026-11-10)
+                            "sameset", "sameset_pair", "read_drafts", "final_future_f16", "nbr",
+                            "pure10"):  # sameset (2026-11-10), reweight-pure10 (2026-12-06)
                     if d.get(key) is not None:
                         entry[key] = d[key]
                 if entry.get("qm") is not None:

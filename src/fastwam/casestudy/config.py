@@ -117,6 +117,25 @@ FOVEA_METHODS = ("sink", "rep", "fov_grid", "fov_cluster", "interlace", "interla
                  "interlace_cal", "interlace_fill", "merge", "interlace_ht")
 LAYER_RULES = ("min_entropy", "fixed")
 SEED_MODES = ("episode_call_hash", "native_fixed")
+PURE10_ACTION_BIAS = ("none", "strict", "oldbody", "nolg2")
+PURE10_VIDEO_BIAS = ("none", "strict", "oldbody", "nolg2", "noself")
+
+
+@dataclass(frozen=True)
+class Pure10Config:
+    """reweight-pure10: pure 10-step spatial sparsity (no step skipping, step0_gain = 1.0) on the fixed near-frame geometric
+    set S = FK body B + sink 84 + wrist fingertips (78, 82) + stratified quad_pick wrist sample of size wrist_n.
+    action_bias / video_bias: none (0), strict (log 2 on deterministic foreground, log 2 + log(47/n_w) on sampled wrist),
+    oldbody (strict plus legacy log(49/|B|) on B), nolg2 (wrist log(47/n_w) only, no log 2), noself (video_bias only:
+    strict with diagonal self-key bias = 0 and same-group off-diagonal wrist bias = log 2 + log(46/(n_w-1))).
+    all10: if True, step 0 also computes S only (no dense step 0)."""
+    wrist_n: int = 16
+    action_bias: str = "strict"
+    video_bias: str = "strict"
+    all10: bool = False
+    tips: tuple[int, ...] = (78, 82)
+    sinks: tuple[int, ...] = (84,)
+    seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -315,6 +334,9 @@ class PruneConfig:
     #: pair (``fovea.pair_bias``: every absent token's stand-in key + log(1 + its absentees), frame-0 keys included); the action rows
     #: keep the arm's own bias.
     sameset_vbias: str = "rule"
+    #: reweight-pure10: pure 10-step spatial sparsity on the fixed near-frame body + wrist set S with independent
+    #: Action / Video reweighting (no step skipping, step0_gain = 1.0).
+    pure10: Optional[Pure10Config] = None
 
 
 @dataclass(frozen=True)
@@ -494,6 +516,19 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             _known_keys(gblock, {"tau"}, "casestudy.prune.gate")
             _require("tau" in gblock, "prune.gate requires tau")
             gate = GateConfig(tau=float(gblock["tau"]))
+        pure10 = None
+        if block.get("pure10") is not None:
+            pblock = dict(block["pure10"])
+            _known_keys(pblock, {f for f in Pure10Config.__dataclass_fields__}, "casestudy.prune.pure10")
+            pure10 = Pure10Config(
+                wrist_n=int(pblock.get("wrist_n", 16)),
+                action_bias=str(pblock.get("action_bias", "strict")),
+                video_bias=str(pblock.get("video_bias", "strict")),
+                all10=bool(pblock.get("all10", False)),
+                tips=tuple(int(x) for x in pblock.get("tips", (78, 82))),
+                sinks=tuple(int(x) for x in pblock.get("sinks", (84,))),
+                seed=int(pblock.get("seed", 0)),
+            )
         prune = PruneConfig(
             selection=str(block.get("selection", "av")),
             keep_ratio=float(block.get("keep_ratio", 0.5)),
@@ -567,7 +602,28 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             late_read_seed=int(block.get("late_read_seed", 0)),
             late_read_tips=tuple(int(x) for x in block.get("late_read_tips", (78, 82))),
             sameset_vbias=str(block.get("sameset_vbias", "rule")),
+            pure10=pure10,
         )
+        if prune.pure10 is not None:
+            p10 = prune.pure10
+            _require(1 <= p10.wrist_n <= 47, f"prune.pure10.wrist_n must be in [1, 47], got {p10.wrist_n}")
+            _require(p10.action_bias in PURE10_ACTION_BIAS,
+                     f"prune.pure10.action_bias must be one of {PURE10_ACTION_BIAS}, got {p10.action_bias!r}")
+            _require(p10.video_bias in PURE10_VIDEO_BIAS,
+                     f"prune.pure10.video_bias must be one of {PURE10_VIDEO_BIAS}, got {p10.video_bias!r}")
+            _require(p10.video_bias != "noself" or p10.wrist_n >= 2,
+                     "prune.pure10 video_bias=noself requires wrist_n >= 2")
+            _require(prune.step0_gain == 1.0 and prune.warmup_steps == 1,
+                     "prune.pure10 requires step0_gain == 1.0 and warmup_steps == 1")
+            _require(not (
+                prune.fovea is not None or prune.fovea_off or prune.step0 is not None or prune.late is not None
+                or prune.late_read is not None or prune.steer is not None or prune.steer_video is not None
+                or prune.recon is not None or prune.summary_grid or prune.action_full_kv or prune.video_full_kv
+                or prune.oracle_kv or prune.dense_bias or prune.video_eager or prune.action_no_future
+                or prune.extrapolate_w is not None or prune.kept_index is not None or prune.reselect_every_step
+                or prune.gate is not None or prune.extra_keep_ratio or prune.full_steps
+                or prune.score_step is not None or prune.score_frames is not None),
+                "prune.pure10 is pure 10-step spatial sparsity and cannot be combined with other pruning extensions")
         if prune.fovea is not None or prune.fovea_off:
             _require(prune.fovea in FOVEA_METHODS, f"prune.fovea must be one of {FOVEA_METHODS} (fovea_off needs a method)")
             _require(not prune.fovea_wzero or prune.fovea in ("interlace_w", "interlace_wfar"),
@@ -892,6 +948,7 @@ __all__ = [
     "GateConfig",
     "NoiseConfig",
     "PruneConfig",
+    "Pure10Config",
     "SteerConfig",
     "TeaCacheConfig",
     "call_seed",

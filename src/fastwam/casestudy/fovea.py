@@ -743,6 +743,98 @@ def curve_read(last: str, grid: sel.Grid, body: dict, b: torch.Tensor, ag: torch
     return rows, bias, sizes
 
 
+def pure10_spec(grid: sel.Grid, body: dict, wrist_n: int, action_bias: str, video_bias: str,
+                tips=(78, 82), sinks=SINKS_NEAR, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+    """reweight-pure10: fixed near-frame geometric sampling set S = FK body B + sink 84 + wrist fingertips (78, 82)
+    + quad_pick wrist sample of size wrist_n, plus exact Action [n_q] and Video [n_q, n_q] key logit bias tensors.
+    Modes:
+      none    : all 0
+      strict  : log(Kf/pf) on deterministic foreground (B, sink, tips); log(Kf/pf) + log(47/n_w) on sampled wrist
+      oldbody : strict, except B gets legacy log(Kf/pf) + log(49/|B|) (Bug A ablation)
+      nolg2   : wrist sample gets log(47/n_w) only, deterministic foreground gets 0 (no frame-level log 2)
+      noself  : (video_bias only) strict off-diagonal, diagonal self-key (j == i) = 0, and for sampled wrist queries
+                (i in wp) the other n_w - 1 sampled wrist keys (j in wp, j != i) get log(Kf/pf) + log(46/(n_w - 1))
+                (Bug B fix).
+    -> (rows [n_q], act_vec [n_q] float32, vid_mat [n_q, n_q] float32, info)."""
+    pf, half = grid.per_frame, grid.width // 2
+    near = torch.arange(pf)
+    ag, wr = near[(near % grid.width) < half], near[(near % grid.width) >= half]
+    lg2 = math.log(grid.num_future / pf)
+    if body is None or "fk" not in body:
+        raise ValueError("pure10_spec: needs the body mask 'fk'")
+    b = torch.tensor(sorted({int(j) for j in body["fk"]}), dtype=torch.long)
+    if b.numel() == 0 or not bool(torch.isin(b, ag).all()):
+        raise ValueError(f"pure10_spec: body mask must be non-empty near-frame agentview tokens, got {b.tolist()}")
+    tip = torch.tensor(sorted({int(x) for x in tips}), dtype=torch.long)
+    if not bool(torch.isin(tip, wr).all()):
+        raise ValueError(f"pure10_spec: tips must be near-frame wrist tokens, got {tip.tolist()}")
+    b_set = set(b.tolist())
+    sink = torch.tensor(sorted({int(x) for x in sinks if int(x) not in b_set}), dtype=torch.long)
+    if sink.numel() and not bool(torch.isin(sink, ag).all()):
+        raise ValueError(f"pure10_spec: sinks must be near-frame agentview tokens, got {sink.tolist()}")
+    w_rest = wr[~torch.isin(wr, tip)]
+    n_w_pool = int(w_rest.numel())
+    n_w = int(wrist_n)
+    if not (1 <= n_w <= n_w_pool):
+        raise ValueError(f"pure10_spec: wrist_n must be in [1, {n_w_pool}], got {wrist_n}")
+    if video_bias == "noself" and n_w < 2:
+        raise ValueError("pure10_spec: video_bias='noself' requires wrist_n >= 2")
+    wp = quad_pick(w_rest, n_w, grid, int(seed) + 1)
+    rows = torch.sort(torch.cat([b, sink, tip, wp])).values
+    if torch.unique(rows).numel() != rows.numel() or not bool((rows < pf).all()):
+        raise RuntimeError(f"pure10_spec: overlapping groups or far-frame token in {rows.tolist()}")
+    wp_set = set(wp.tolist())
+    n_q = int(rows.numel())
+    n_ag = int(ag.numel())
+    n_b = int(b.numel())
+
+    def _vec(mode: str) -> torch.Tensor:
+        out = torch.zeros(n_q, dtype=torch.float32)
+        if mode == "none":
+            return out
+        lg_w = math.log(n_w_pool / n_w)
+        lg_b = math.log(n_ag / n_b)
+        for idx, j in enumerate(rows.tolist()):
+            if mode == "strict":
+                out[idx] = lg2 + (lg_w if j in wp_set else 0.0)
+            elif mode == "oldbody":
+                out[idx] = lg2 + (lg_b if j in b_set else (lg_w if j in wp_set else 0.0))
+            elif mode == "nolg2":
+                out[idx] = lg_w if j in wp_set else 0.0
+            else:
+                raise ValueError(f"pure10_spec: unknown bias mode {mode!r}")
+        return out
+
+    act_vec = _vec(action_bias)
+    if video_bias == "noself":
+        base = _vec("strict")
+        vid_mat = base.unsqueeze(0).expand(n_q, n_q).clone()
+        lg_w_cond = lg2 + math.log((n_w_pool - 1) / (n_w - 1))
+        rows_list = rows.tolist()
+        for ri, qi in enumerate(rows_list):
+            if qi in wp_set:
+                for cj, kj in enumerate(rows_list):
+                    if kj in wp_set and cj != ri:
+                        vid_mat[ri, cj] = lg_w_cond
+            vid_mat[ri, ri] = 0.0
+    elif video_bias in ("none", "strict", "oldbody", "nolg2"):
+        vid_mat = _vec(video_bias).unsqueeze(0).expand(n_q, n_q).clone()
+    else:
+        raise ValueError(f"pure10_spec: unknown video_bias {video_bias!r}")
+
+    off = vid_mat[~torch.eye(n_q, dtype=torch.bool)]
+    info = {
+        "body": b.tolist(),
+        "sink": sink.tolist(),
+        "tips": tip.tolist(),
+        "wrist_sampled": wp.tolist(),
+        "action_bias_vals": sorted({round(float(x), 6) for x in act_vec.tolist()}),
+        "video_bias_diag": sorted({round(float(x), 6) for x in torch.diagonal(vid_mat).tolist()}),
+        "video_bias_offdiag": sorted({round(float(x), 6) for x in off.tolist()}),
+    }
+    return rows, act_vec, vid_mat, info
+
+
 def pair_bias(rows, body, grid: sel.Grid) -> tuple[torch.Tensor, dict, dict]:
     """sameset P3: the video rows' key bias when the future tokens computed are only ``rows`` (near-frame tokens that include the
     agentview body set ``body``). Every absent future token gets one stand-in among the present keys: an agentview token off the

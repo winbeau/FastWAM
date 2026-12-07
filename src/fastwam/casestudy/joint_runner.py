@@ -1048,12 +1048,16 @@ class JointCaseStudyRunner:
         if cfg.prune is not None and cfg.prune.late_read_last in fv.BODY_READS and body_rows is None:
             # body-select: the last step reads the agentview body mask of this call (the adapter's body_masks option)
             raise ValueError(f"prune.late_read_last {cfg.prune.late_read_last} needs body_rows")
+        if cfg.prune is not None and cfg.prune.pure10 is not None and body_rows is None:
+            raise ValueError("prune.pure10 needs body_rows")
         if cfg.prune is not None and cfg.prune.late_read_last in fv.CALL_SEED_READS and body_rows is not None:
             # wrist-cover: block16 draws its centre from the call's noise seed; chain2-curves: the drop order / the clump centre too
             body_rows = {**body_rows, "draw_seed": int(seed)}
         self._body_rows = body_rows  # body-select: the anchor set f1body49 (_explore_rows) reads this call's body mask
         if cfg.prune is not None and (cfg.prune.side0_use is not None or cfg.prune.mem_route):
             # step0-sparse-r2: R1 / R3b / R7 score on casestudy.score_layer (B's layer; R7 has no dense step 0 from call 1 on).
+            self._layers = {"act": int(cfg.score_layer), "inst": -1}
+        if cfg.prune is not None and cfg.prune.pure10 is not None and cfg.score_layer is not None:
             self._layers = {"act": int(cfg.score_layer), "inst": -1}
         if cfg.prune is not None and cfg.prune.step0 is not None:
             # step0-sparse: no dense step 0 to choose the layer on; A->V always on casestudy.score_layer.
@@ -1144,7 +1148,7 @@ class JointCaseStudyRunner:
         prune = cfg.prune
         is_cf = prune is not None and prune.selection == "cf"
         first_call = self._layers is None
-        want_scores = prune is not None and prune.selection in ("av", "vv", "cf", "diff", "diff_global")
+        want_scores = prune is not None and prune.pure10 is None and prune.selection in ("av", "vv", "cf", "diff", "diff_global")
         # V→V mass: dumped on dense score runs (record_vv) and needed by selection=vv.
         want_vv = cfg.record_vv or (prune is not None and prune.selection == "vv")
         capture_first_step = cfg.record_attention or want_scores
@@ -1417,6 +1421,26 @@ class JointCaseStudyRunner:
         qm_rec: Optional[list] = [] if cfg.qm is not None else None
         if qm_rec is not None and _capture_kv is None:
             _capture_kv = {}
+        # reweight-pure10: fixed near-frame geometric set S with independent Action / Video reweighting, all 10 steps run.
+        p10 = prune.pure10 if prune is not None else None
+        p10_rows: Optional[torch.Tensor] = None
+        p10_act_vec: Optional[torch.Tensor] = None
+        p10_vid_mat: Optional[torch.Tensor] = None
+        if p10 is not None:
+            if float(prune.step0_gain) != 1.0:
+                raise RuntimeError(f"pure10 requires step0_gain == 1.0, got {prune.step0_gain}")
+            p10_rows, p10_act_vec, p10_vid_mat, p10_info = fv.pure10_spec(
+                grid, body_rows, p10.wrist_n, p10.action_bias, p10.video_bias,
+                tips=p10.tips, sinks=p10.sinks, seed=p10.seed,
+            )
+            p10_rows = p10_rows.to(model.device)
+            if p10.all10:
+                kept = p10_rows
+            diag["pure10"] = {
+                "wrist_n": int(p10.wrist_n), "action_bias": p10.action_bias, "video_bias": p10.video_bias,
+                "all10": bool(p10.all10), "step0_gain": float(prune.step0_gain),
+                "rows": p10_rows.cpu().tolist(), "n_rows": int(p10_rows.numel()), **p10_info,
+            }
 
         for s in range(steps):
             ts_v = t_video[s].unsqueeze(0).to(dtype=latents_video.dtype, device=model.device)
@@ -1436,8 +1460,10 @@ class JointCaseStudyRunner:
 
             # ---- mode for this step
             mode = "full"
-            if (prune is not None and not dense_bias and s >= prune.warmup_steps and not gated_dense
-                    and s not in prune.full_steps):
+            if p10 is not None and p10.all10:
+                mode = "pruned"
+            elif (prune is not None and not dense_bias and s >= prune.warmup_steps and not gated_dense
+                  and s not in prune.full_steps):
                 mode = "pruned"
             if tea is not None:
                 block0 = self.video.blocks[0]
@@ -1529,6 +1555,21 @@ class JointCaseStudyRunner:
                                 & ((w_[:, None] - w_[None]).abs() <= 1) & (idx_rel[:, None] != idx_rel[None])).float()
                     nbr_acc = torch.zeros(n_q, device=model.device)
                 fv_mask_v = fv_mask_a = None
+                p10_step = p10 is not None and mode == "pruned"
+                p10_mask_v = p10_mask_a = None
+                if p10_step:
+                    if not torch.equal(idx_rel, p10_rows):
+                        raise RuntimeError(f"pure10: step {s} computes {idx_rel.tolist()}, not S")
+                    n_act = int(pre_a["tokens"].shape[1])
+                    if bool((p10_act_vec != 0).any()):
+                        p10_mask_a = torch.zeros((1, 1, 1, f0 + n_q + n_act), device=model.device, dtype=xv.dtype)
+                        p10_mask_a[..., f0:f0 + n_q] = p10_act_vec.to(device=model.device, dtype=xv.dtype)
+                    if p10.video_bias == "noself" and bool((p10_vid_mat != 0).any()):
+                        p10_mask_v = torch.zeros((1, 1, n_q, f0 + n_q), device=model.device, dtype=xv.dtype)
+                        p10_mask_v[0, 0, :, f0:] = p10_vid_mat.to(device=model.device, dtype=xv.dtype)
+                    elif p10.video_bias != "none" and bool((p10_vid_mat != 0).any()):
+                        p10_mask_v = torch.zeros((1, 1, 1, f0 + n_q), device=model.device, dtype=xv.dtype)
+                        p10_mask_v[..., f0:] = p10_vid_mat[0].to(device=model.device, dtype=xv.dtype)
                 if fv_step or p0_step:
                     # Key logit bias log(n_g) of representatives (rep) and region tokens (fov), for every row; no mask at
                     # all without a bias, so that the kernel is S0's. step0-sparse: every probe key + log(Kf / 39) on step 0.
@@ -1689,6 +1730,8 @@ class JointCaseStudyRunner:
                             kv_k, kv_v = k_vid, v_vid
                             if fv_step or p0_step:
                                 vmask = cal_v if cal_v is not None else fv_mask_v
+                            elif p10_step:
+                                vmask = p10_mask_v
                         out_v = flash_attention(q=io_v[0], k=kv_k, v=kv_v, num_heads=self.num_heads, ctx_mask=vmask)
                         n_vk = int(kv_k.shape[1])
                         if nbr_on:
@@ -1754,6 +1797,8 @@ class JointCaseStudyRunner:
                         k_all = torch.cat([k_vid, io_a[1]], dim=1)
                         v_all = torch.cat([v_vid, io_a[2]], dim=1)
                         kept_cols = slice(f0, f0 + n_q)
+                        if p10_step:
+                            amask = p10_mask_a
                     if layer == 0:
                         cost_steps.append([n_q, n_vk, int(io_a[0].shape[1]), int(k_all.shape[1])])
                         cost_dim = int(io_a[0].shape[-1])
@@ -1853,10 +1898,10 @@ class JointCaseStudyRunner:
                         fattn_acc[:f0] += pa_m[:f0]
                         fattn_acc[f0 + idx_rel] += pa_m[f0:f0 + n_q]
                     if layer in capture_layers:
-                        if p0_step and idx_rel.numel() != num_future:
-                            # step0-sparse: the probes' columns of the full layout [frame-0 | Kf | action] (softmax with
-                            # step 0's key bias), 0 on the uncomputed future tokens.
-                            pm = self._masked_probs(io_a[0], k_all, fv_mask_a)
+                        if (p0_step or p10_step) and idx_rel.numel() != num_future:
+                            # step0-sparse / pure10 all10: the computed rows' columns of [frame-0 | Kf | action]
+                            # (softmax with step 0's key bias), 0 on uncomputed future tokens.
+                            pm = self._masked_probs(io_a[0], k_all, fv_mask_a if p0_step else p10_mask_a)
                             n_a = int(pm.shape[0])
                             probs = torch.zeros((n_a, f0 + num_future + n_a), dtype=pm.dtype, device=pm.device)
                             probs[:, :f0] = pm[:, :f0]
@@ -2381,7 +2426,9 @@ class JointCaseStudyRunner:
                                    slices=[int(x.numel()) for x in fplan.slices], truncated=int(fplan.truncated.numel()))
             if prune is not None and not route_plan and (s == prune.warmup_steps - 1 or (mode == "pruned" and prune.reselect_every_step)):
                 k = 0 if prune.keep_ratio == 0.0 else max(1, int(round(prune.keep_ratio * num_future)))
-                if prune.kept_index is not None:
+                if p10 is not None:
+                    kept = p10_rows
+                elif prune.kept_index is not None:
                     # Keep-set taken from a dense rollout: no score is computed here.
                     kept = torch.tensor(
                         sorted({int(i) for i in prune.kept_index if 0 <= int(i) < num_future}),
@@ -2726,6 +2773,10 @@ class JointCaseStudyRunner:
                     if av is not None and float(av.sum()) > 0:
                         diag["kept_av_mass_fraction"] = float((av[kept].sum() / av.sum()).item())
 
+        if p10 is not None:
+            want_modes = ["pruned"] * steps if p10.all10 else (["full"] + ["pruned"] * (steps - 1))
+            if modes != want_modes or float(prune.step0_gain) != 1.0:
+                raise RuntimeError(f"pure10 check failed: modes={modes}, want={want_modes}, step0_gain={prune.step0_gain}")
         diag["modes"] = modes
         diag["computed_steps"] = sum(1 for m in modes if m != "skip")
         if prune is not None:
