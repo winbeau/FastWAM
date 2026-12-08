@@ -117,7 +117,7 @@ FOVEA_METHODS = ("sink", "rep", "fov_grid", "fov_cluster", "interlace", "interla
                  "interlace_cal", "interlace_fill", "merge", "interlace_ht")
 LAYER_RULES = ("min_entropy", "fixed")
 SEED_MODES = ("episode_call_hash", "native_fixed")
-PURE10_ACTION_BIAS = ("none", "strict", "oldbody", "nolg2")
+PURE10_ACTION_BIAS = ("none", "strict", "oldbody", "nolg2", "eb_ht")
 PURE10_VIDEO_BIAS = ("none", "strict", "oldbody", "nolg2", "noself")
 
 
@@ -338,10 +338,13 @@ class PruneConfig:
     #: Action / Video reweighting (no step skipping, step0_gain = 1.0).
     pure10: Optional[Pure10Config] = None
     #: Unified GeoMass camera-role selection options (selection in {"role_split", "uniform_all"}).
-    #: role_bias: "none" | "strict" (GeoMass exact HT: log(F_eff) det + log(N_w/n_w) wrist) | "ht" (uniform log(Kf/k)).
+    #: role_bias: "none" | "eb_ht" (Empirical-Bayes unified wrist HT, c=role_bias_c, b_3rd=0) | "eb_ht_near" | "strict" | "ht".
     role_bias: str = "none"
     role_bias_lam: float = 1.0
-    far_gamma: float = 0.5
+    role_bias_c: float = 3.0
+    far_gamma: float = 0.25
+    wr_far_ratio: float = 0.2
+    wr_far_min: int = 2
 
 
 @dataclass(frozen=True)
@@ -610,7 +613,10 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             pure10=pure10,
             role_bias=str(block.get("role_bias", "none")),
             role_bias_lam=float(block.get("role_bias_lam", 1.0)),
-            far_gamma=float(block.get("far_gamma", 0.5)),
+            role_bias_c=float(block.get("role_bias_c", 3.0)),
+            far_gamma=float(block.get("far_gamma", 0.25)),
+            wr_far_ratio=float(block.get("wr_far_ratio", 0.2)),
+            wr_far_min=int(block.get("wr_far_min", 2)),
         )
         if prune.pure10 is not None:
             p10 = prune.pure10
@@ -722,7 +728,8 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             _require(prune.warmup_steps == 1 and prune.score_step is None and prune.kept_index is None
                      and prune.score_frames is None and not prune.reselect_every_step and prune.extra_keep_ratio == 0.0
                      and prune.gate is None, "the diff/role selections score once at the warm-up step 0 (no other selection option)")
-        _require(prune.role_bias in ("none", "strict", "ht"), "prune.role_bias must be none, strict, or ht")
+        _require(prune.role_bias in ("none", "strict", "ht", "eb_ht", "eb_ht_near"),
+                 "prune.role_bias must be none, eb_ht, eb_ht_near, strict, or ht")
         _require(not prune.diff_debug_av or prune.selection in ("diff", "diff_global"), "prune.diff_debug_av needs a diff selection")
         _require(0.0 <= prune.keep_ratio <= 1.0, "prune.keep_ratio must be in [0, 1]")
         _require(1 <= prune.warmup_steps < steps, "prune.warmup_steps must be in [1, num_inference_steps)")

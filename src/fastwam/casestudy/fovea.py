@@ -788,12 +788,17 @@ def pure10_spec(grid: sel.Grid, body: dict, wrist_n: int, action_bias: str, vide
     n_ag = int(ag.numel())
     n_b = int(b.numel())
 
+    all_wr_set = set(tip.tolist()) | wp_set
+    n_wr_tot = int(wr.numel())
+
     def _vec(mode: str) -> torch.Tensor:
         out = torch.zeros(n_q, dtype=torch.float32)
         if mode == "none":
             return out
         lg_w = math.log(n_w_pool / n_w)
         lg_b = math.log(n_ag / n_b)
+        k_wr_all = len(all_wr_set)
+        lg_eb = math.log((n_wr_tot + 3.0) / float(k_wr_all + 3.0)) if (0 < k_wr_all < n_wr_tot) else 0.0
         for idx, j in enumerate(rows.tolist()):
             if mode == "strict":
                 out[idx] = lg2 + (lg_w if j in wp_set else 0.0)
@@ -801,6 +806,8 @@ def pure10_spec(grid: sel.Grid, body: dict, wrist_n: int, action_bias: str, vide
                 out[idx] = lg2 + (lg_b if j in b_set else (lg_w if j in wp_set else 0.0))
             elif mode == "nolg2":
                 out[idx] = lg_w if j in wp_set else 0.0
+            elif mode == "eb_ht":
+                out[idx] = lg_eb if j in all_wr_set else 0.0
             else:
                 raise ValueError(f"pure10_spec: unknown bias mode {mode!r}")
         return out

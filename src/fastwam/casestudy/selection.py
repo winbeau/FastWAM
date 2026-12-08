@@ -20,6 +20,7 @@ marked ADAPTATION.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -175,17 +176,101 @@ def fps_grid(h: int, w: int, k: int, anchors: tuple[tuple[int, int], ...] = ()) 
     return chosen
 
 
+def min_dcov_grid(
+    h: int,
+    w: int,
+    k: int,
+    anchors: tuple[tuple[int, int], ...] = (),
+    exclude: tuple[tuple[int, int], ...] | list[tuple[int, int]] | set[tuple[int, int]] = (),
+) -> list[tuple[int, int]]:
+    """Deterministic greedy minimization of average 2D coverage radius d_cov(S) on an h x w grid.
+    Minimizes (1/HW) sum_u min_{q in S} ||x_u - x_q||_2 with interior-first, center-first tie-breaking.
+    Strictly nested across budgets k and guarantees zero corner waste prior to interior saturation."""
+    if k <= 0:
+        return []
+    pts = [(r, c) for r in range(h) for c in range(w)]
+    excl = set(exclude)
+    avail_count = sum(1 for p in pts if p not in excl)
+    k = min(int(k), avail_count)
+    if k <= 0:
+        return []
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    dist = {p: {q: math.hypot(p[0] - q[0], p[1] - q[1]) for q in pts} for p in pts}
+    is_border = {p: int(p[0] == 0 or p[0] == h - 1 or p[1] == 0 or p[1] == w - 1) for p in pts}
+    c_dist = {p: (p[0] - cy) ** 2 + (p[1] - cx) ** 2 for p in pts}
+
+    chosen: list[tuple[int, int]] = []
+    chosen_set: set[tuple[int, int]] = set()
+    for a in anchors:
+        if 0 <= a[0] < h and 0 <= a[1] < w and a not in excl and a not in chosen_set:
+            chosen.append(a)
+            chosen_set.add(a)
+            if len(chosen) == k:
+                return chosen
+
+    if chosen:
+        min_d = {u: min(dist[u][q] for q in chosen) for u in pts}
+    else:
+        min_d = {u: float("inf") for u in pts}
+
+    while len(chosen) < k:
+        pool = [p for p in pts if p not in chosen_set and p not in excl]
+        if not pool:
+            break
+        if not chosen:
+            best = min(
+                pool,
+                key=lambda p: (round(sum(dist[u][p] for u in pts), 10), is_border[p], c_dist[p], p[0], p[1]),
+            )
+        else:
+            best = min(
+                pool,
+                key=lambda p: (
+                    round(sum(min(min_d[u], dist[u][p]) for u in pts), 10),
+                    is_border[p],
+                    c_dist[p],
+                    p[0],
+                    p[1],
+                ),
+            )
+        chosen.append(best)
+        chosen_set.add(best)
+        for u in pts:
+            d_ub = dist[u][best]
+            if d_ub < min_d[u]:
+                min_d[u] = d_ub
+    return chosen
+
+
+def min_dcov_1sat(h: int, w: int, anchors: tuple[tuple[int, int], ...] = ()) -> int:
+    """Smallest prefix length of min_dcov_grid(h, w, anchors) achieving max_u d(u, S) <= 1.0."""
+    pts = [(r, c) for r in range(h) for c in range(w)]
+    order = min_dcov_grid(h, w, len(pts), anchors=anchors)
+    min_d = {u: float("inf") for u in pts}
+    for idx, q in enumerate(order, 1):
+        for u in pts:
+            d = math.hypot(u[0] - q[0], u[1] - q[1])
+            if d < min_d[u]:
+                min_d[u] = d
+        if max(min_d.values()) <= 1.0 + 1e-9:
+            return idx
+    return len(pts)
+
+
 def role_split_indices(
     score: torch.Tensor,
     k: int,
     grid: Grid,
     tips: tuple[tuple[int, int], ...] = ((5, 1), (5, 5)),
-    far_gamma: float = 0.5,
+    far_gamma: float = 0.25,
+    wr_far_ratio: float = 0.2,
+    wr_far_min: int = 2,
 ) -> tuple[torch.Tensor, dict]:
-    """GeoMass Camera-Role Split selection (50/50 balanced across cameras):
-      - 3rd-person (static): temporal-discounted foreground change (f=0 weight 1.0, f>=1 weight far_gamma^f)
-      - Wrist (ego-motion): deterministic max-min FPS coverage anchored at fingertips (near frame first)
-    Returns (sorted kept indices [k], metadata dict for exact GeoMass HT bias)."""
+    """GeoMass v2 Camera-Role Split selection (50/50 balanced across cameras):
+      - 3rd-person (static): execution-horizon discounted foreground change (f=0: 1.0, f>=1: far_gamma^f)
+      - Wrist (ego-motion): deterministic min_dcov_grid coverage anchored at fingertips with
+        coverage-guarded execution-horizon far spill (disjoint min_dcov_grid on f=1 once near 1-saturated).
+    Returns (sorted kept indices [k], metadata dict for GeoMass Empirical-Bayes HT bias)."""
     device = score.device
     pf = grid.per_frame
     h, w, vw = grid.height, grid.width, grid.width // 2
@@ -209,19 +294,31 @@ def role_split_indices(
     n_3rd_near = sum(1 for j in idx_3rd if j < pf)
     n_3rd_far = len(idx_3rd) - n_3rd_near
 
-    # Wrist: deterministic max-min FPS coverage on near frame (overflow to far frame only if k_wr > h*vw)
+    # Wrist: min_dcov_grid on near frame + coverage-guarded execution-horizon disjoint spill to far frame
     wr_per = h * vw
-    n_wr_near = min(k_wr, wr_per)
-    n_wr_far = max(0, k_wr - wr_per)
-    pts_near = fps_grid(h, vw, n_wr_near, anchors=tips)
+    n_wr_far_overflow = max(0, k_wr - wr_per)
+    spill = 0
+    if n_fut_frames > 1 and wr_far_ratio > 0.0:
+        k_1sat = min_dcov_1sat(h, vw, anchors=tips)
+        spill = min(max(0, k_wr - k_1sat), int(round(wr_far_ratio * k_wr)))
+        if spill < wr_far_min:
+            spill = 0
+    n_wr_far = min(wr_per, max(n_wr_far_overflow, spill)) if n_fut_frames > 1 else 0
+    n_wr_near = k_wr - n_wr_far
+
+    pts_near = min_dcov_grid(h, vw, n_wr_near, anchors=tips)
     idx_wr_near = [r * w + (vw + c) for (r, c) in pts_near]
     tip_indices = {r * w + (vw + c) for (r, c) in tips[:n_wr_near] if 0 <= r < h and 0 <= c < vw}
     sampled_wrist = {j for j in idx_wr_near if j not in tip_indices}
     idx_wr_far = []
     if n_wr_far > 0 and n_fut_frames > 1:
-        pts_far = fps_grid(h, vw, min(n_wr_far, wr_per), anchors=tips)
+        n_disjoint = min(n_wr_far, wr_per - len(pts_near))
+        pts_far = min_dcov_grid(h, vw, n_disjoint, anchors=(), exclude=pts_near)
+        if n_wr_far > len(pts_far):
+            pts_far = min_dcov_grid(h, vw, n_wr_far, anchors=tuple(pts_far))
         idx_wr_far = [pf + r * w + (vw + c) for (r, c) in pts_far]
         sampled_wrist.update(idx_wr_far)
+    all_wrist = set(idx_wr_near) | set(idx_wr_far)
 
     kept = torch.tensor(sorted(set(idx_3rd + idx_wr_near + idx_wr_far)), dtype=torch.long, device=device)
     meta = {
@@ -229,9 +326,11 @@ def role_split_indices(
         "wr_per": wr_per,
         "n_tips": len(tip_indices),
         "n_wr_near": n_wr_near,
+        "n_wr_far": n_wr_far,
         "n_3rd_near": n_3rd_near,
         "n_3rd_far": n_3rd_far,
         "sampled_wrist": sampled_wrist,
+        "all_wrist": all_wrist,
     }
     return kept, meta
 
@@ -242,7 +341,7 @@ def uniform_all_indices(
     device: torch.device,
     tips: tuple[tuple[int, int], ...] = ((5, 1), (5, 5)),
 ) -> tuple[torch.Tensor, dict]:
-    """GeoScaffold-style symmetric uniform spatial coverage (FPS) on BOTH cameras (near frame first)."""
+    """GeoScaffold-style symmetric uniform spatial coverage (min_dcov_grid) on BOTH cameras (near frame first)."""
     pf = grid.per_frame
     h, w, vw = grid.height, grid.width, grid.width // 2
     n_fut_frames = grid.frames - 1
@@ -251,17 +350,19 @@ def uniform_all_indices(
     k_wr = k - k_3rd
     cam_per = h * vw
 
-    pts_3rd = fps_grid(h, vw, min(k_3rd, cam_per), anchors=())
+    pts_3rd = min_dcov_grid(h, vw, min(k_3rd, cam_per), anchors=())
     idx_3rd = [r * w + c for (r, c) in pts_3rd]
     if k_3rd > cam_per and n_fut_frames > 1:
-        idx_3rd += [pf + r * w + c for (r, c) in fps_grid(h, vw, min(k_3rd - cam_per, cam_per), anchors=())]
+        idx_3rd += [pf + r * w + c for (r, c) in min_dcov_grid(h, vw, min(k_3rd - cam_per, cam_per), anchors=())]
 
     n_wr_near = min(k_wr, cam_per)
-    pts_wr = fps_grid(h, vw, n_wr_near, anchors=tips)
+    pts_wr = min_dcov_grid(h, vw, n_wr_near, anchors=tips)
     idx_wr = [r * w + (vw + c) for (r, c) in pts_wr]
     tip_indices = {r * w + (vw + c) for (r, c) in tips[:n_wr_near] if 0 <= r < h and 0 <= c < vw}
+    n_wr_far = 0
     if k_wr > cam_per and n_fut_frames > 1:
-        idx_wr += [pf + r * w + (vw + c) for (r, c) in fps_grid(h, vw, min(k_wr - cam_per, cam_per), anchors=tips)]
+        n_wr_far = min(k_wr - cam_per, cam_per)
+        idx_wr += [pf + r * w + (vw + c) for (r, c) in min_dcov_grid(h, vw, n_wr_far, anchors=tips)]
 
     kept = torch.tensor(sorted(set(idx_3rd + idx_wr)), dtype=torch.long, device=device)
     meta = {
@@ -269,9 +370,11 @@ def uniform_all_indices(
         "wr_per": cam_per,
         "n_tips": len(tip_indices),
         "n_wr_near": n_wr_near,
+        "n_wr_far": n_wr_far,
         "n_3rd_near": min(k_3rd, cam_per),
         "n_3rd_far": max(0, k_3rd - cam_per),
         "sampled_wrist": {j for j in idx_wr if j not in tip_indices},
+        "all_wrist": set(idx_wr),
     }
     return kept, meta
 

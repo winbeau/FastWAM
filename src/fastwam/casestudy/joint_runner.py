@@ -2462,7 +2462,14 @@ class JointCaseStudyRunner:
                                 else sel.per_view_topk(score, k, grid))
                     elif prune.selection in ("role_split", "uniform_all"):
                         if prune.selection == "role_split":
-                            kept, rmeta = sel.role_split_indices(diff_score, k, grid, far_gamma=prune.far_gamma)
+                            kept, rmeta = sel.role_split_indices(
+                                diff_score,
+                                k,
+                                grid,
+                                far_gamma=prune.far_gamma,
+                                wr_far_ratio=prune.wr_far_ratio,
+                                wr_far_min=prune.wr_far_min,
+                            )
                         else:
                             kept, rmeta = sel.uniform_all_indices(k, grid, model.device)
                         if prune.role_bias != "none" and prune.role_bias_lam != 0.0:
@@ -2470,12 +2477,23 @@ class JointCaseStudyRunner:
                             rb = torch.zeros(n_k, dtype=torch.float32)
                             if prune.role_bias == "ht":
                                 rb.fill_(prune.role_bias_lam * math.log(num_future / float(n_k)))
-                            else:  # "strict": GeoMass exact analytical HT
+                            elif prune.role_bias in ("eb_ht", "eb_ht_near"):
+                                # GeoMass v2 Empirical-Bayes / Laplace-smoothed unified wrist HT (Action-stream only):
+                                # b_3rd = 0; all wrist tokens (incl. fingertip Voronoi centers) get log((P_w + c)/(k_w + c)).
+                                wr_per = int(rmeta["wr_per"])
+                                all_wr = rmeta["all_wrist"]
+                                k_w = int(rmeta["n_wr_near"]) if prune.role_bias == "eb_ht_near" else min(len(all_wr), wr_per)
+                                c_eb = float(prune.role_bias_c)
+                                lg_w = math.log((wr_per + c_eb) / float(k_w + c_eb)) if (0 < k_w < wr_per) else 0.0
+                                if lg_w != 0.0:
+                                    for ii, jj in enumerate(kept.cpu().tolist()):
+                                        if jj in all_wr:
+                                            rb[ii] = prune.role_bias_lam * lg_w
+                            else:  # legacy "strict"
                                 lg_f = math.log(float(rmeta["n_fut_frames"]))
                                 n_wr_s = len(rmeta["sampled_wrist"])
                                 n_wr_pool = max(1, rmeta["wr_per"] - rmeta["n_tips"])
                                 lg_w = math.log(n_wr_pool / float(max(1, n_wr_s))) if n_wr_s > 0 else 0.0
-                                # Frame factor for 3rd-person smoothly adjusts if far-frame tokens entered
                                 f_eff_3rd = float(rmeta["n_fut_frames"]) / (1.0 + rmeta["n_3rd_far"] / float(max(1, rmeta["n_3rd_near"])))
                                 lg_3rd = math.log(max(1.0, f_eff_3rd))
                                 pf_ = grid.per_frame
@@ -2483,9 +2501,9 @@ class JointCaseStudyRunner:
                                 for ii, jj in enumerate(kept.cpu().tolist()):
                                     if jj in rmeta["sampled_wrist"]:
                                         rb[ii] = prune.role_bias_lam * (lg_f + lg_w)
-                                    elif (jj % pf_) % grid.width >= half_:  # fingertip anchor on wrist
+                                    elif (jj % pf_) % grid.width >= half_:
                                         rb[ii] = prune.role_bias_lam * lg_f
-                                    else:  # deterministic 3rd-person foreground
+                                    else:
                                         rb[ii] = prune.role_bias_lam * lg_3rd
                             role_act_vec = rb.to(model.device)
                         else:
