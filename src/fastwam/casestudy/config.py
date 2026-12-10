@@ -338,13 +338,19 @@ class PruneConfig:
     #: Action / Video reweighting (no step skipping, step0_gain = 1.0).
     pure10: Optional[Pure10Config] = None
     #: Unified GeoMass camera-role selection options (selection in {"role_split", "uniform_all"}).
-    #: role_bias: "none" | "eb_ht" (Empirical-Bayes unified wrist HT, c=role_bias_c, b_3rd=0) | "eb_ht_near" | "strict" | "ht".
+    #: role_bias: "none" | "s2_w95" (GeoMass v3 Winsorized Parseval Wiener HT, b_far=0) | "s1" | "eb_ht" | "eb_ht_near" | "strict" | "ht" | "mc" | "csmc" | "csmc10" | "cf_csmc" | "ea_csmc".
     role_bias: str = "none"
     role_bias_lam: float = 1.0
     role_bias_c: float = 3.0
-    far_gamma: float = 0.25
+    csmc_tau: float = 0.02
+    far_gamma: float = 0.5
     wr_far_ratio: float = 0.2
-    wr_far_min: int = 2
+    wr_far_min: int = 0
+    wr_sampler: str = "ucov"
+    per_frame_role: bool = False
+    wr_budget_frac: float = 0.5
+    lookahead_gamma: float = 1.0
+    vid_reweight_lam: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -614,9 +620,15 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             role_bias=str(block.get("role_bias", "none")),
             role_bias_lam=float(block.get("role_bias_lam", 1.0)),
             role_bias_c=float(block.get("role_bias_c", 3.0)),
-            far_gamma=float(block.get("far_gamma", 0.25)),
+            csmc_tau=float(block.get("csmc_tau", 0.02)),
+            far_gamma=float(block.get("far_gamma", 0.5)),
             wr_far_ratio=float(block.get("wr_far_ratio", 0.2)),
-            wr_far_min=int(block.get("wr_far_min", 2)),
+            wr_far_min=int(block.get("wr_far_min", 0)),
+            wr_sampler=str(block.get("wr_sampler", "ucov")),
+            per_frame_role=bool(block.get("per_frame_role", False)),
+            wr_budget_frac=float(block.get("wr_budget_frac", 0.5)),
+            lookahead_gamma=float(block.get("lookahead_gamma", 1.0)),
+            vid_reweight_lam=float(block.get("vid_reweight_lam", 0.0)),
         )
         if prune.pure10 is not None:
             p10 = prune.pure10
@@ -728,8 +740,13 @@ def parse_config(raw: Optional[dict]) -> CaseStudyConfig:
             _require(prune.warmup_steps == 1 and prune.score_step is None and prune.kept_index is None
                      and prune.score_frames is None and not prune.reselect_every_step and prune.extra_keep_ratio == 0.0
                      and prune.gate is None, "the diff/role selections score once at the warm-up step 0 (no other selection option)")
-        _require(prune.role_bias in ("none", "strict", "ht", "eb_ht", "eb_ht_near"),
-                 "prune.role_bias must be none, eb_ht, eb_ht_near, strict, or ht")
+        _require(prune.role_bias in ("none", "s2_w95", "s1", "strict", "ht", "eb_ht", "eb_ht_near", "mc", "csmc", "csmc10", "cf_csmc", "ea_csmc", "zsig_ea", "zsig2_ea", "sig_ea", "ezsig2_ea", "ezsig1_ea"),
+                 "prune.role_bias must be none, s2_w95, s1, eb_ht, eb_ht_near, strict, ht, mc, csmc, csmc10, cf_csmc, ea_csmc, zsig_ea, zsig2_ea, sig_ea, ezsig2_ea, or ezsig1_ea")
+        _require(prune.csmc_tau >= 0.0, "prune.csmc_tau must be >= 0")
+        _require(prune.wr_sampler in ("ucov", "min_dcov", "fps", "random", "rand_stagger", "quad_rand_stagger", "dcov_stagger", "shift_dcov", "sys_zorder", "sys_zorder_u", "sys_hilbert"),
+                 "prune.wr_sampler must be ucov, min_dcov, fps, random, rand_stagger, quad_rand_stagger, dcov_stagger, shift_dcov, sys_zorder, sys_zorder_u, or sys_hilbert")
+        _require(0.0 < prune.wr_budget_frac < 1.0,
+                 "prune.wr_budget_frac must be in (0, 1)")
         _require(not prune.diff_debug_av or prune.selection in ("diff", "diff_global"), "prune.diff_debug_av needs a diff selection")
         _require(0.0 <= prune.keep_ratio <= 1.0, "prune.keep_ratio must be in [0, 1]")
         _require(1 <= prune.warmup_steps < steps, "prune.warmup_steps must be in [1, num_inference_steps)")

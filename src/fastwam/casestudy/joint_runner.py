@@ -1152,13 +1152,14 @@ class JointCaseStudyRunner:
         # V→V mass: dumped on dense score runs (record_vv) and needed by selection=vv.
         want_vv = cfg.record_vv or (prune is not None and prune.selection == "vv")
         capture_first_step = cfg.record_attention or want_scores
-        # Layer choice needs every layer on the episode's first call; afterwards one layer.
+        # Layer choice needs every layer on the episode's first call; cf_csmc / ea_csmc also captures all layers at step 0.
         all_layers = set(range(self.num_layers))
+        need_all_act_layers = prune is not None and prune.role_bias in ("cf_csmc", "ea_csmc", "zsig_ea", "zsig2_ea", "sig_ea", "ezsig2_ea", "ezsig1_ea") and prune.role_bias_lam != 0.0
         if first_call:
             act_layers = all_layers if capture_first_step else set()
             inst_layers = all_layers if is_cf else set()
         else:
-            act_layers = {self._layers["act"]} if capture_first_step else set()
+            act_layers = (all_layers if need_all_act_layers else {self._layers["act"]}) if capture_first_step else set()
             inst_layers = {self._layers["inst"]} if is_cf else set()
 
         # ---- frame-0 prefill (once per call)
@@ -1559,10 +1560,16 @@ class JointCaseStudyRunner:
                 p10_step = p10 is not None and mode == "pruned"
                 p10_mask_v = p10_mask_a = None
                 role_mask_a = None
+                role_mask_v = None
                 if not p10_step and mode == "pruned" and role_act_vec is not None and bool((role_act_vec != 0).any()):
                     n_act = int(pre_a["tokens"].shape[1])
                     role_mask_a = torch.zeros((1, 1, 1, f0 + n_q + n_act), device=model.device, dtype=xv.dtype)
                     role_mask_a[..., f0:f0 + n_q] = role_act_vec.to(device=model.device, dtype=xv.dtype)
+                    if prune.vid_reweight_lam != 0.0:
+                        rv_mat = (prune.vid_reweight_lam * role_act_vec).unsqueeze(0).expand(n_q, n_q).clone()
+                        rv_mat.fill_diagonal_(0.0)
+                        role_mask_v = torch.zeros((1, 1, n_q, f0 + n_q), device=model.device, dtype=xv.dtype)
+                        role_mask_v[0, 0, :, f0:] = rv_mat.to(device=model.device, dtype=xv.dtype)
                 if p10_step:
                     if not torch.equal(idx_rel, p10_rows):
                         raise RuntimeError(f"pure10: step {s} computes {idx_rel.tolist()}, not S")
@@ -1738,6 +1745,8 @@ class JointCaseStudyRunner:
                                 vmask = cal_v if cal_v is not None else fv_mask_v
                             elif p10_step:
                                 vmask = p10_mask_v
+                            elif role_mask_v is not None:
+                                vmask = role_mask_v
                         out_v = flash_attention(q=io_v[0], k=kv_k, v=kv_v, num_heads=self.num_heads, ctx_mask=vmask)
                         n_vk = int(kv_k.shape[1])
                         if nbr_on:
@@ -2469,6 +2478,11 @@ class JointCaseStudyRunner:
                                 far_gamma=prune.far_gamma,
                                 wr_far_ratio=prune.wr_far_ratio,
                                 wr_far_min=prune.wr_far_min,
+                                wr_sampler=prune.wr_sampler,
+                                per_frame=prune.per_frame_role,
+                                seed=int(seed),
+                                wr_budget_frac=prune.wr_budget_frac,
+                                lookahead_gamma=prune.lookahead_gamma,
                             )
                         else:
                             kept, rmeta = sel.uniform_all_indices(k, grid, model.device)
@@ -2477,9 +2491,94 @@ class JointCaseStudyRunner:
                             rb = torch.zeros(n_k, dtype=torch.float32)
                             if prune.role_bias == "ht":
                                 rb.fill_(prune.role_bias_lam * math.log(num_future / float(n_k)))
+                            elif prune.role_bias in ("cf_csmc", "ea_csmc"):
+                                # Stratum-exact (camera, frame) step-0 mass conservation (all-layer mean attention)
+                                # ea_csmc execution-anchors lookahead frames f >= 1: b_{c,f} = min(b_raw_{c,f}, b_raw_{c,0})
+                                m_fut = torch.stack(
+                                    [sel.future_mass(p, grid) for p in p_src.values()]
+                                ).mean(dim=0).detach().float().cpu()
+                                rb, b_cf = sel.cf_csmc_bias(
+                                    m_fut,
+                                    kept,
+                                    grid.frames - 1,
+                                    grid.height,
+                                    grid.width,
+                                    tau=prune.csmc_tau,
+                                    lam=prune.role_bias_lam,
+                                    n_exec_frames=(1 if prune.role_bias == "ea_csmc" else None),
+                                )
+                                diag["cf_csmc_b"] = {f"c{c}_f{f}": round(float(v), 4) for (c, f), v in b_cf.items()}
+                            elif prune.role_bias in ("zsig_ea", "zsig2_ea", "sig_ea", "ezsig2_ea", "ezsig1_ea"):
+                                # Softmax-coupled signal-conserving reweighting (per-query mean m_fut, sum in [0, 1])
+                                m_fut_q = torch.stack(
+                                    [sel.future_mass(p, grid) / max(1, int(p.shape[0])) for p in p_src.values()]
+                                ).mean(dim=0).detach().float().cpu()
+                                sig_v = diff_score if diff_score is not None else torch.ones(num_future, dtype=torch.float32)
+                                is_ez = prune.role_bias in ("ezsig2_ea", "ezsig1_ea")
+                                rb, b_cf = sel.zsig_ea_csmc_bias(
+                                    m_fut_q,
+                                    sig_v,
+                                    kept,
+                                    grid.frames - 1,
+                                    grid.height,
+                                    grid.width,
+                                    tau=prune.csmc_tau,
+                                    lam=prune.role_bias_lam,
+                                    n_exec_frames=1,
+                                    power=(2.0 if prune.role_bias in ("zsig2_ea", "ezsig2_ea") else 1.0),
+                                    use_z_ratio=(prune.role_bias != "sig_ea"),
+                                    subtract_floor=is_ez,
+                                    ea_z_ratio=is_ez,
+                                )
+                                diag["cf_csmc_b"] = {f"c{c}_f{f}": round(float(v), 4) for (c, f), v in b_cf.items()}
+                            elif prune.role_bias in ("mc", "csmc", "csmc10"):
+                                # 1-scalar (mc) or 2-scalar camera-stratified (csmc / csmc10) step-0 mass conservation
+                                m_fut = sel.future_mass(p_act, grid).detach().float().cpu()
+                                tau = 0.10 if prune.role_bias == "csmc10" else 0.02
+                                kept_cpu = kept.cpu()
+                                if prune.role_bias == "mc":
+                                    rho = float(m_fut[kept_cpu].sum()) / max(float(m_fut.sum()), 1e-12)
+                                    b_all = max(0.0, min(6.0, math.log((1.0 + tau) / (max(0.0, min(1.0, rho)) + tau))))
+                                    rb.fill_(prune.role_bias_lam * b_all)
+                                else:
+                                    third_m, wrist_m = grid.future_view_masks(m_fut.device)
+                                    kept_list = kept_cpu.tolist()
+                                    k3_idx = [j for j in kept_list if bool(third_m[j])]
+                                    kw_idx = [j for j in kept_list if bool(wrist_m[j])]
+                                    rho_3 = (float(m_fut[k3_idx].sum()) / max(float(m_fut[third_m].sum()), 1e-12)) if k3_idx else 0.0
+                                    rho_w = (float(m_fut[kw_idx].sum()) / max(float(m_fut[wrist_m].sum()), 1e-12)) if kw_idx else 0.0
+                                    b_3 = max(0.0, min(6.0, math.log((1.0 + tau) / (max(0.0, min(1.0, rho_3)) + tau))))
+                                    b_w = max(0.0, min(6.0, math.log((1.0 + tau) / (max(0.0, min(1.0, rho_w)) + tau))))
+                                    for ii, jj in enumerate(kept_list):
+                                        rb[ii] = prune.role_bias_lam * (b_w if bool(wrist_m[jj]) else b_3)
+                            elif prune.role_bias in ("s2_w95", "s1"):
+                                # GeoMass v3 Winsorized Parseval (Wiener) Energy-Ratio EB-HT (Pool (i) Executed-Only, b_far=0)
+                                n_exec = int(rmeta["wr_per"])
+                                c_eb = float(prune.role_bias_c)
+                                exec_wr = rmeta["exec_wrist"]
+                                exec_3rd = rmeta["exec_3rd"]
+                                exec_3rd_loc = rmeta["exec_3rd_local"]
+                                p_wr = min(1.0, len(exec_wr) / float(max(1, n_exec)))
+                                b_wr = math.log((n_exec + c_eb) / float(n_exec * p_wr + c_eb)) if p_wr < 1.0 else 0.0
+                                if len(exec_3rd_loc) >= n_exec:
+                                    p_3rd = 1.0
+                                else:
+                                    s_ex = rmeta["s_3rd_exec"].float().clamp_min(0.0)
+                                    w_ex = (s_ex.clamp_max(torch.quantile(s_ex, 0.95)) ** 2) if prune.role_bias == "s2_w95" else s_ex
+                                    tot_w = float(w_ex.sum())
+                                    if tot_w > 1e-12 and exec_3rd_loc:
+                                        p_3rd = float(w_ex[exec_3rd_loc].sum()) / tot_w
+                                    else:
+                                        p_3rd = len(exec_3rd_loc) / float(max(1, n_exec))
+                                p_3rd = min(1.0, max(0.0, p_3rd))
+                                b_3rd = math.log((n_exec + c_eb) / float(n_exec * p_3rd + c_eb)) if p_3rd < 1.0 else 0.0
+                                for ii, jj in enumerate(kept.cpu().tolist()):
+                                    if jj in exec_wr:
+                                        rb[ii] = prune.role_bias_lam * b_wr
+                                    elif jj in exec_3rd:
+                                        rb[ii] = prune.role_bias_lam * b_3rd
+                                    # else: non-executed far frame -> 0.0 strictly
                             elif prune.role_bias in ("eb_ht", "eb_ht_near"):
-                                # GeoMass v2 Empirical-Bayes / Laplace-smoothed unified wrist HT (Action-stream only):
-                                # b_3rd = 0; all wrist tokens (incl. fingertip Voronoi centers) get log((P_w + c)/(k_w + c)).
                                 wr_per = int(rmeta["wr_per"])
                                 all_wr = rmeta["all_wrist"]
                                 k_w = int(rmeta["n_wr_near"]) if prune.role_bias == "eb_ht_near" else min(len(all_wr), wr_per)
